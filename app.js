@@ -279,7 +279,7 @@ function renderZone() {
       <div class="pillrow"><span class="pill outw">Triple-tap to end</span><button class="pill outw" data-act="end-seg">End segment</button></div></div>`;
   } else {
     z.innerHTML = `
-      <div class="rings" aria-hidden="true"><div class="core">${ic('scissors')}</div></div>
+      <div class="rings" aria-hidden="true"><div class="core">${ic('tap')}</div></div>
       <div class="gest">
         <div><span class="key">2×</span> Snip the last ${S.settings.leadIn} seconds</div>
         <div><span class="key c">3×</span> Start / end a longer segment</div>
@@ -454,7 +454,7 @@ function renderReview() {
       <h2>${fmt(total)} · ${q.length} snip${q.length === 1 ? '' : 's'}</h2>
       <p>From ${esc(shows.join(', '))} — played back in the order you heard them. Nothing to name, no playlist to set up.</p>
       <div class="strip" aria-hidden="true">${q.map(s => `<i class="${s.kind === 'segment' ? 's' : ''}" style="flex:${Math.max(durOf(s), 12)}"></i>`).join('')}</div>
-      <button class="btn tan" data-act="play-session">${ic('play', 'f s18')} Play session</button>
+      <button class="btn session-play" data-act="play-session">${ic('play', 'f s18')} Play session</button>
     </section>
     <div class="sech"><h3>Queue</h3><span class="muted" style="font-size:13px">Tap one to start there</span></div>
     <div class="list">${q.map(s => clipRow(s)).join('')}</div>`
@@ -523,7 +523,7 @@ function renderPlayer() {
       <div class="times"><span class="mono" id="pcur">${fmt(R0.start)}</span><button class="speed" data-act="rate" aria-label="Playback speed">${P.rate}×</button><span class="mono muted" id="prem">−${fmt(R0.end - R0.start)}</span></div>
     </div>
     <div class="transcript ${P.quoting ? 'quoting' : ''}" id="ptx">
-      <span class="label muted">${P.quoting ? 'Tap the first word, then the last word' : 'Transcript · auto'}</span>
+      <span class="label muted">${P.quoting ? 'Tap the first word, then the last word' : 'Transcript · tap a sentence to jump'}</span>
       ${ss.map(s => {
         const out = s.e < it.start + 0.3 || s.s > it.end - 0.3;
         let off = 0;
@@ -896,6 +896,70 @@ function renameDialog(title, value, onOk) {
   $('#rnf').onsubmit = e => { e.preventDefault(); onOk(i.value.trim()); closeSheet(); };
 }
 
+/* ---------- edit a saved snip's time boundaries without changing its ID or albums ---------- */
+function editSnipSheet(id) {
+  const s = snip(id);
+  if (!s) return;
+  const ep = EP[s.ep];
+  if (!ep) return;
+  // The editing sheet never alters the original file or its transcript timestamps.
+  // Pausing prevents the current player from advancing while the user adjusts the range.
+  if (A.mode === 'player') audio.pause();
+  const minimum = 1; // each saved clip must contain at least one second of audio
+  const draft = { start: s.start, end: s.end };
+  openSheet(`<div class="sh"><h2>Adjust saved clip</h2><button class="iconbtn" data-act="close-sheet" aria-label="Cancel editing">${ic('x', 's18')}</button></div>
+    <p class="muted" style="margin:0">Moved the capture too late or too early? Adjust the clip boundaries to include the full sentence. The original podcast isn't changed.</p>
+    <div class="trim-field"><label for="trim-start"><b>Start</b><output id="trim-start-time" for="trim-start">${fmt(draft.start)}</output></label>
+      <input id="trim-start" type="range" min="0" max="${Math.max(0, ep.duration - minimum)}" step="0.5" value="${draft.start}" aria-label="Clip start time">
+      <div class="trim-nudge"><button type="button" id="trim-start-minus">−5 s</button><button type="button" id="trim-start-plus">+5 s</button></div></div>
+    <div class="trim-field"><label for="trim-end"><b>End</b><output id="trim-end-time" for="trim-end">${fmt(draft.end)}</output></label>
+      <input id="trim-end" type="range" min="${minimum}" max="${ep.duration}" step="0.5" value="${draft.end}" aria-label="Clip end time">
+      <div class="trim-nudge"><button type="button" id="trim-end-minus">−5 s</button><button type="button" id="trim-end-plus">+5 s</button></div></div>
+    <p class="mono" id="trim-duration" aria-live="polite" style="margin:0"></p>
+    <div class="trim-context" id="trim-context"></div>
+    <div class="hstack"><button class="btn card" type="button" data-act="close-sheet">Cancel</button><button class="btn ink" type="button" id="trim-save">Save changes</button></div>`);
+  const start = $('#trim-start'), end = $('#trim-end');
+  const roundHalf = v => Math.round(v * 2) / 2;
+  const contextAt = t => {
+    const ss = ep.sentences;
+    const hit = ss.find(x => t >= x.s && t < x.e) || ss.find(x => x.s >= t) || ss[ss.length - 1];
+    return hit ? hit.t : '';
+  };
+  const repaint = () => {
+    start.value = draft.start; end.value = draft.end;
+    $('#trim-start-time').textContent = fmt(draft.start);
+    $('#trim-end-time').textContent = fmt(draft.end);
+    $('#trim-duration').textContent = `Selected ${fmt(draft.start)}–${fmt(draft.end)} · ${fmt(draft.end - draft.start)} long`;
+    $('#trim-context').innerHTML = `<div><strong>Near start</strong><p>${esc(contextAt(draft.start))}</p></div><div><strong>Near end</strong><p>${esc(contextAt(draft.end))}</p></div>`;
+    $('#trim-start-minus').disabled = draft.start <= 0;
+    $('#trim-start-plus').disabled = draft.start >= draft.end - minimum;
+    $('#trim-end-minus').disabled = draft.end <= draft.start + minimum;
+    $('#trim-end-plus').disabled = draft.end >= ep.duration;
+  };
+  const setStart = value => { draft.start = roundHalf(clamp(value, 0, draft.end - minimum)); repaint(); };
+  const setEnd = value => { draft.end = roundHalf(clamp(value, draft.start + minimum, ep.duration)); repaint(); };
+  start.addEventListener('input', () => setStart(Number(start.value)));
+  end.addEventListener('input', () => setEnd(Number(end.value)));
+  $('#trim-start-minus').onclick = () => setStart(draft.start - 5);
+  $('#trim-start-plus').onclick = () => setStart(draft.start + 5);
+  $('#trim-end-minus').onclick = () => setEnd(draft.end - 5);
+  $('#trim-end-plus').onclick = () => setEnd(draft.end + 5);
+  $('#trim-save').onclick = () => {
+    if (!(draft.start >= 0 && draft.end <= ep.duration && draft.end - draft.start >= minimum)) {
+      toast('Clip must be at least one second long and inside the episode'); return;
+    }
+    s.start = draft.start; s.end = draft.end;
+    save(); closeSheet();
+    if (A.mode === 'player' && !P.done && P.list[P.i]?.type === 'snip' && P.list[P.i].id === id) {
+      seekTo(s.start); renderPlayer(); // player remains paused, ready to play the edited range
+    }
+    if (TAB === 'review') renderReview();
+    if (TAB === 'library') renderLibrary();
+    toast(`Clip updated · ${fmt(s.start)}–${fmt(s.end)}`);
+  };
+  repaint();
+}
+
 /* ---------- settings & onboarding ---------- */
 function settingsSheet() {
   const s = S.settings;
@@ -913,7 +977,7 @@ function settingsSheet() {
 }
 const ONB = [
   { h: 'Snip without stopping', p: 'Your hands are busy and the podcast keeps going. Double-tap anywhere to keep the last 20 seconds. Triple-tap to bracket a longer story.',
-    pic: `<div class="rings" style="width:200px"><div class="core">${ic('scissors')}</div></div>` },
+    pic: `<div class="rings" style="width:200px"><div class="core">${ic('tap')}</div></div>` },
   { h: 'Hear it again tonight', p: 'Everything you snipped plays back as one short session, in the order you heard it. For each one: keep it, or let it go.',
     pic: `<div class="demo-tape"><div class="tape" style="pointer-events:none"><div class="played" style="width:62%"></div><div class="ticks"></div><i class="mk" style="left:14%"></i><i class="sg" style="left:28%;width:10%"></i><i class="mk" style="left:47%"></i><i class="mk" style="left:58%"></i><div class="ph" style="left:62%"></div></div></div>` },
   { h: 'Keep the words that matter', p: 'Pull exact quotes from the transcript and sort snips into albums — like photo albums for things you heard.',
@@ -989,12 +1053,13 @@ const ACT = {
   'player-menu': () => {
     const ref = P.list[P.i], it = pItem();
     openSheet(`<div class="menu">
-      ${ref.type === 'snip' ? `<button class="arow" data-act="rename-snip" data-id="${it.id}">${ic('pencil', 's18')}Rename snip</button>` : ''}
+      ${ref.type === 'snip' ? `<button class="arow" data-act="edit-snip" data-id="${it.id}">${ic('settings', 's18')}Adjust clip start & end</button><button class="arow" data-act="rename-snip" data-id="${it.id}">${ic('pencil', 's18')}Rename snip</button>` : ''}
       <button class="arow" data-act="p-goto">${ic('headphones', 's18')}Open in episode at ${fmt(it.start)}</button>
       <button class="arow" data-act="p-restart">${ic('replay', 's18')}Play from the start</button>
       ${ref.type === 'snip' ? `<button class="arow danger" data-act="delete-snip" data-id="${it.id}">${ic('trash', 's18')}Delete snip</button>` : ''}</div>`);
   },
   'p-restart': () => { closeSheet(); seekTo(pRange().start); playAudio(); },
+  'edit-snip': el => editSnipSheet(el.dataset.id),
   'rename-snip': el => { const s = snip(el.dataset.id); renameDialog('Rename snip', titleOf(s), v => { s.name = v || undefined; save(); if (A.mode === 'player') renderPlayer(); if (TAB === 'library') renderLibrary(); if (TAB === 'review') renderReview(); }); },
   'delete-snip': el => confirmDialog('Delete this snip?', 'It will be removed from every album. This can’t be undone.', 'Delete', () => {
     const id = el.dataset.id; closeSheet(); removeSnipHard(id);
@@ -1031,7 +1096,7 @@ const ACT = {
     const { type, id, album: alb } = el.dataset, canOut = alb && alb !== 'kept';
     openSheet(`<div class="menu">
       <button class="arow" data-act="${type === 'quote' ? 'play-quote' : 'open-single'}" data-id="${id}">${ic('play', 's18')}Play</button>
-      ${type === 'snip' ? `<button class="arow" data-act="rename-snip" data-id="${id}">${ic('pencil', 's18')}Rename</button>` : `<button class="arow" data-act="share-quote" data-id="${id}">${ic('share', 's18')}Share</button>`}
+      ${type === 'snip' ? `<button class="arow" data-act="edit-snip" data-id="${id}">${ic('settings', 's18')}Adjust clip start & end</button><button class="arow" data-act="rename-snip" data-id="${id}">${ic('pencil', 's18')}Rename</button>` : `<button class="arow" data-act="share-quote" data-id="${id}">${ic('share', 's18')}Share</button>`}
       <button class="arow" data-act="${type === 'quote' ? 'quote-album' : 'snip-album'}" data-id="${id}">${ic('album', 's18')}Albums & labels</button>
       ${canOut ? `<button class="arow" data-act="take-out" data-type="${type}" data-id="${id}" data-album="${alb}">${ic('x', 's18')}Take out of this album</button>` : ''}
       <button class="arow danger" data-act="${type === 'quote' ? 'delete-quote' : 'delete-snip'}" data-id="${id}">${ic('trash', 's18')}Delete</button></div>`);
@@ -1050,6 +1115,18 @@ const ACT = {
 document.addEventListener('click', e => {
   const w = e.target.closest('#ptx.quoting .w');
   if (w) return onWordTap(w);
+  const line = e.target.closest('#ptx:not(.quoting) .line:not(.out)');
+  if (line && A.mode === 'player' && !P.done) {
+    const it = pItem();
+    const sentence = EP[it.ep].sentences[Number(line.dataset.s)];
+    if (sentence) {
+      const R = pRange();
+      seekTo(clamp(sentence.s, R.start, Math.max(R.start, R.end - 0.1)));
+      if (audio.paused) playAudio();
+      updatePlayerLive(true);
+    }
+    return;
+  }
   const el = e.target.closest('[data-act]');
   if (!el || el.disabled) return;
   const fn = ACT[el.dataset.act];
