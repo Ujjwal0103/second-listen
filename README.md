@@ -34,3 +34,14 @@ State (snips, quotes, albums, settings) is saved in `localStorage` on each phone
 
 ## Credits
 The episode scripts, audio pipeline and app code were written with AI assistance (Claude, Anthropic). The design comes from the team's Figma lo-fi and hi-fi prototypes.
+
+## Around me (microphone capture)
+- Choose **Around me · Mic** on First Listen, then tap **Start microphone** and grant permission.
+- While the microphone is on, double-tap anywhere in the capture area to mark the preceding 20 seconds, or triple-tap to start/end a longer clip. Tap **Stop microphone & save** before reviewing.
+- The full active microphone session is recorded **locally on your device** so clips can be saved retroactively and edited afterward. Audio blobs use **IndexedDB**; clip boundaries and album info use localStorage. Nothing is uploaded.
+- Microphone clips appear in Review and can be played, trimmed, kept and placed in albums. They have **no automatic transcript or quote extraction**.
+- Microphone access **requires HTTPS or localhost** (phone on `http://192.168.x.x:8000` is not sufficient). Test on GitHub Pages or another HTTPS deployment. Keep the screen on and this app foregrounded while recording. Recording stops after 10 minutes; the app won't capture sounds before tapping Start.
+- This records **physical sounds captured by the mic**, not digital sound from other apps. Phone operating systems do not let ordinary web pages intercept arbitrary app audio. Ask permission from anyone whose voice you record.
+
+### AI attribution (team)
+The December 1 additions (clickable transcript seeking, clip editing, capture icon, Review button styling) and December 2 microphone capture implementation were developed with OpenAI ChatGPT assistance and require team review and on-device testing. Original project code was authored with Claude assistance. The visual design remains the team's own.
