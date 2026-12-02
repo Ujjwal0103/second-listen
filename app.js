@@ -49,11 +49,11 @@ function autoTitle(it) {
   const words = s.t.split(' ');
   return '“' + words.slice(0, 6).join(' ').replace(/[,.;:!?]$/, '') + (words.length > 6 ? '…' : '') + '”';
 }
-const titleOf = it => it.name || autoTitle(it);
-const epLabel = ep => `${EP[ep].show} · Ep. ${EP[ep].number}`;
+const titleOf = it => it.name || (it.ambient ? `Around me · ${new Date(it.created).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}` : autoTitle(it));
+const epLabel = ep => EP[ep]?.ambient ? 'Around me · Microphone' : `${EP[ep].show} · Ep. ${EP[ep].number}`;
 const durOf = it => it.end - it.start;
 function peaksFor(ep, a, b, n) {
-  const p = EP[ep].peaks, out = [];
+  const p = EP[ep].peaks || [], out = [];
   for (let i = 0; i < n; i++) {
     const t0 = a + (b - a) * i / n, t1 = a + (b - a) * (i + 1) / n;
     let m = 0;
@@ -151,6 +151,7 @@ function preloadAll() {
 }
 function loadEp(ep) {
   if (A.ep === ep) return;
+  if (EP[ep]?.ambient && !blobs[ep]) { toast('This microphone recording is missing from device storage.'); return; }
   audio.src = blobs[ep] || EP[ep].audio;
   A.ep = ep;
 }
@@ -163,6 +164,166 @@ function playAudio() {
   if (p && p.catch) p.catch(() => toast('Tap play to start audio'));
 }
 const now = () => audio.currentTime || 0;
+
+/* ---------- live microphone capture (separate from podcast audio) ----------
+   A whole microphone session is recorded after explicit consent so taps can
+   bookmark the PREVIOUS 20 seconds, just like podcast clips. The blob is saved
+   to IndexedDB (localStorage cannot hold audio). No upload or transcription.
+   Each snip references this session by its episode id + time range. ---------- */
+const M = { active: false, stopping: false, finalizing: false, stream: null, recorder: null, chunks: [], started: 0, id: null };
+const isAmbient = () => S.listen.source === 'ambient';
+const micElapsed = () => M.active ? (performance.now() - M.started) / 1000 : 0;
+const micTitle = () => 'Microphone session';
+let recordingDbPromise;
+function recordingDB() {
+  if (recordingDbPromise) return recordingDbPromise;
+  recordingDbPromise = new Promise((resolve, reject) => {
+    if (!window.indexedDB) return reject(new Error('No on-device audio storage available'));
+    const req = indexedDB.open('second-listen-recordings', 1);
+    req.onupgradeneeded = () => { if (!req.result.objectStoreNames.contains('audio')) req.result.createObjectStore('audio'); };
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error || new Error('Could not open recording storage'));
+  });
+  return recordingDbPromise;
+}
+async function recordingPut(id, blob) {
+  const db = await recordingDB();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction('audio', 'readwrite');
+    tx.objectStore('audio').put(blob, id);
+    tx.oncomplete = resolve;
+    tx.onerror = () => reject(tx.error || new Error('Could not save microphone recording'));
+    tx.onabort = () => reject(tx.error || new Error('Microphone recording save was aborted'));
+  });
+}
+async function recordingGet(id) {
+  const db = await recordingDB();
+  return new Promise((resolve, reject) => {
+    const req = db.transaction('audio', 'readonly').objectStore('audio').get(id);
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error);
+  });
+}
+async function recordingDelete(id) {
+  try {
+    const db = await recordingDB();
+    await new Promise((resolve, reject) => {
+      const tx = db.transaction('audio', 'readwrite');
+      tx.objectStore('audio').delete(id);
+      tx.oncomplete = resolve;
+      tx.onerror = () => reject(tx.error);
+    });
+  } catch (e) { console.warn('Could not clear old microphone audio', e); }
+}
+const makeAmbientEpisode = meta => ({
+  id: meta.id, title: micTitle(), show: 'Around me', number: '', ambient: true,
+  duration: meta.duration, cover: ['sage', 'butter'], location: '', entities: [],
+  sentences: [], peaks: []
+});
+async function hydrateAmbient() {
+  S.ambientSessions = S.ambientSessions || [];
+  await Promise.all(S.ambientSessions.map(async meta => {
+    EP[meta.id] = makeAmbientEpisode(meta);
+    try {
+      const blob = await recordingGet(meta.id);
+      if (blob) blobs[meta.id] = URL.createObjectURL(blob);
+      else console.warn('Missing microphone file for session', meta.id);
+    } catch (e) { console.warn('Microphone audio could not be opened', e); }
+  }));
+}
+async function startMic() {
+  if (M.active || M.stopping) return;
+  if (!window.isSecureContext || !navigator.mediaDevices?.getUserMedia) {
+    toast('Microphone requires HTTPS or localhost. Open the deployed app on your phone.', null, null, 7000);
+    return;
+  }
+  if (!window.MediaRecorder) { toast('Microphone recording is not supported by this browser.'); return; }
+  try { await recordingDB(); }
+  catch (e) { toast('This browser cannot store recordings on this device.', null, null, 7000); return; }
+  try {
+    // Called from a real user click. Never activate the microphone silently.
+    const stream = await navigator.mediaDevices.getUserMedia({ audio: true, video: false });
+    if (!isAmbient()) { stream.getTracks().forEach(track => track.stop()); return; }
+    audio.pause(); A.mode = null;
+    const recorder = new MediaRecorder(stream);
+    const id = 'mic-' + uid();
+    M.active = true; M.stopping = false; M.finalizing = false; M.id = id; M.stream = stream; M.recorder = recorder;
+    M.started = performance.now(); M.chunks = [];
+    EP[id] = makeAmbientEpisode({ id, duration: 0 });
+    recorder.ondataavailable = e => { if (e.data?.size) M.chunks.push(e.data); };
+    recorder.onerror = e => { console.error('Microphone recorder error', e); toast('Microphone recording error. Stop and retry.'); };
+    recorder.onstop = () => { void finalizeMic(); };
+    stream.getAudioTracks().forEach(track => track.addEventListener('ended', () => {
+      if (M.active && !M.stopping) void stopMic();
+    }));
+    recorder.start(1000);
+    L.zone = 'idle'; L.rec = null; L.taps = 0;
+    renderListen();
+    keepAwake(true);
+    announce('Microphone on. Double-tap to save the last 20 seconds or triple-tap for a segment.');
+  } catch (e) {
+    if (M.stream) M.stream.getTracks().forEach(t => t.stop());
+    M.active = false; M.stopping = false;
+    console.warn('Cannot start microphone', e);
+    toast(e.name === 'NotAllowedError' ? 'Microphone permission denied. Enable it in browser settings.' : 'Could not start microphone. Check phone permissions.', null, null, 6500);
+    renderListen();
+  }
+}
+async function stopMic() {
+  if (!M.active || M.stopping) return;
+  if (L.rec) endSegment(); // preserves the current long segment
+  M.stopping = true;
+  // Snapshot the wall-clock duration while MediaRecorder is still running.
+  EP[M.id].duration = Math.max(1, micElapsed());
+  try {
+    if (M.recorder?.state !== 'inactive') M.recorder.stop();
+    else await finalizeMic();
+  } catch (e) { console.warn('Stopping microphone failed', e); await finalizeMic(); }
+}
+async function finalizeMic() {
+  if (!M.active || M.finalizing) return;
+  M.finalizing = true; M.stopping = true;
+  const id = M.id;
+  const duration = EP[id]?.duration || Math.max(1, micElapsed());
+  M.stream?.getTracks().forEach(t => t.stop());
+  const type = M.recorder?.mimeType || M.chunks[0]?.type || 'audio/webm';
+  const blob = new Blob(M.chunks, { type });
+  const hasClips = S.snips.some(s => s.ep === id);
+  let saved = false;
+  if (hasClips && blob.size > 0) {
+    try {
+      await recordingPut(id, blob);
+      blobs[id] = URL.createObjectURL(blob);
+      S.ambientSessions.push({ id, duration, created: Date.now() });
+      saved = true;
+    } catch (e) {
+      console.error('Cannot store microphone recording', e);
+      // Keep the audio playable for the current tab; do not falsely claim persistence.
+      blobs[id] = URL.createObjectURL(blob);
+      toast('Recorded, but could not save to phone storage. Do not reload.', null, null, 8500);
+    }
+  }
+  if (!hasClips || !blob.size) {
+    S.snips = S.snips.filter(s => s.ep !== id);
+    delete EP[id];
+  }
+  save(); updateBadge();
+  M.active = false; M.stopping = false; M.finalizing = false; M.stream = null; M.recorder = null;
+  M.chunks = []; M.id = null;
+  keepAwake(false);
+  renderListen();
+  if (hasClips && saved) toast('Microphone stopped · Your clips are ready in Review', 'Review', () => setTab('review'), 6500);
+  else if (!hasClips) toast('Microphone stopped · No clips saved');
+  announce('Microphone off.');
+}
+function removeAmbientIfOrphaned(id) {
+  if (!EP[id]?.ambient || (M.active && M.id === id) || S.snips.some(s => s.ep === id) || S.quotes.some(q => q.ep === id)) return;
+  S.ambientSessions = (S.ambientSessions || []).filter(m => m.id !== id);
+  if (blobs[id]) URL.revokeObjectURL(blobs[id]);
+  delete blobs[id]; delete EP[id];
+  void recordingDelete(id);
+  save();
+}
 
 /* ---------- feedback ---------- */
 let actx;
@@ -206,6 +367,7 @@ function mediaSession(title, artist) {
 /* ---------- navigation ---------- */
 let TAB = 'listen';
 function setTab(t, push = true) {
+  if (M.active && t !== 'listen') { toast('Stop microphone first to save your clips.'); return; }
   if (!['listen', 'review', 'library'].includes(t)) t = 'listen';
   TAB = t;
   clearToast();
@@ -230,9 +392,11 @@ const curEp = () => S.listen.ep;
 const listenPlaying = () => A.mode === 'listen' && !audio.paused;
 
 function renderListen() {
+  if (isAmbient()) return renderAmbientListen();
   const e = EP[curEp()];
   const el = $('#screen-listen');
   el.innerHTML = `
+    ${sourceSwitch()}
     <div class="np">
       <span class="cover" style="${cv(e.cover)};width:56px;height:56px" aria-hidden="true"></span>
       <button class="np-text" data-act="episodes" aria-label="Change episode. Now playing ${esc(e.title)}">
@@ -254,9 +418,36 @@ function renderListen() {
     </div>`;
   renderZone(); renderTape(); updateListenLive();
 }
+function sourceSwitch() {
+  return `<div class="source-select" role="group" aria-label="What are you listening to?">
+    <button data-act="source-podcast" aria-pressed="${!isAmbient()}">${ic('headphones', 's16')} Podcast audio</button>
+    <button data-act="source-mic" aria-pressed="${isAmbient()}">${ic('mic', 's16')} Around me · Mic</button>
+  </div>`;
+}
+function renderAmbientListen() {
+  $('#screen-listen').innerHTML = `${sourceSwitch()}
+    <div class="mic-header">
+      <div class="mic-head"><span class="mic-light ${M.active ? 'live' : ''}"></span>
+        <div><b>${M.active ? 'Listening to your surroundings' : 'Listen to sounds around you'}</b>
+          <small>${M.active ? 'Your microphone is on · sound stays on this device' : 'Uses your phone microphone, not podcast playback'}</small></div></div>
+      <span class="mono" id="mic-time">${M.active ? fmt(micElapsed()) : '0:00'}</span>
+    </div>
+    <div class="zone" id="zone" role="button" tabindex="${M.active ? 0 : -1}" aria-label="${M.active ? 'Double-tap to save previous 20 seconds, triple-tap to start or end a segment' : 'Microphone off'}"></div>
+    <div class="mic-action">
+      ${M.active ? `<button class="btn mic-stop" data-act="mic-stop" ${M.stopping ? 'disabled' : ''}>${ic('x', 's18')} ${M.stopping ? 'Saving audio…' : 'Stop microphone & save'}</button>`
+        : `<button class="btn mic-start" data-act="mic-start">${ic('mic', 's18')} Start microphone</button>`}
+      <p>${M.active ? 'Tap while the phone stays unlocked. Stop microphone to review your saved clips.' : 'You choose when the microphone starts. Double-tap to save the previous 20 seconds; triple-tap to bracket a longer moment.'}</p>
+    </div>`;
+  renderZone();
+  updateListenLive();
+}
 function renderZone() {
   const z = $('#zone'); if (!z) return;
   z.className = 'zone ' + (L.zone === 'moment' ? 'moment' : L.zone === 'recording' ? 'recording' : '');
+  if (isAmbient() && !M.active) {
+    z.innerHTML = `<div class="mic-empty">${ic('mic')}<h2>Microphone off</h2><p>Tap Start microphone below to begin capturing surrounding sounds.</p></div>`;
+    return;
+  }
   if (L.zone === 'moment' && L.lastSnip) {
     const s = snip(L.lastSnip);
     if (!s) { L.zone = 'idle'; return renderZone(); }
@@ -298,6 +489,11 @@ function renderTape() {
 }
 function updateListenLive() {
   if (TAB !== 'listen') return;
+  if (isAmbient()) {
+    const mt = $('#mic-time'); if (mt) mt.textContent = fmt(micElapsed());
+    const rt = $('#rtimer'); if (rt && L.rec) rt.textContent = fmt(micElapsed() - L.rec.start);
+    return;
+  }
   const e = EP[curEp()];
   const t = A.mode === 'listen' && A.ep === e.id ? now() : (S.listen.pos[e.id] || 0);
   const pct = (t / e.duration) * 100;
@@ -339,25 +535,27 @@ function listenPlay() {
   // a user gesture is a good moment to unlock the feedback sound
   if (S.settings.sound && !actx) { try { actx = new (window.AudioContext || window.webkitAudioContext)(); } catch (e) {} }
 }
-function listenTime() { return A.mode === 'listen' && A.ep === curEp() ? now() : (S.listen.pos[curEp()] || 0); }
+function listenTime() { return isAmbient() ? micElapsed() : (A.mode === 'listen' && A.ep === curEp() ? now() : (S.listen.pos[curEp()] || 0)); }
 function captureMoment() {
-  const t = listenTime(), ep = curEp();
-  if (t < 1) { toast('Press play first — a snip saves what you just heard.'); return null; }
-  const s = { id: uid(), kind: 'moment', ep, start: Math.max(0, t - S.settings.leadIn), end: t, created: Date.now(), status: 'queue', tags: [] };
+  if (isAmbient() && (!M.active || M.stopping)) { toast('Start the microphone before capturing nearby sounds.'); return null; }
+  const t = listenTime(), ep = isAmbient() ? M.id : curEp();
+  if (t < 1) { toast(isAmbient() ? 'Microphone is warming up — try again in a second.' : 'Press play first — a snip saves what you just heard.'); return null; }
+  const s = { id: uid(), kind: 'moment', ep, start: Math.max(0, t - S.settings.leadIn), end: t, created: Date.now(), status: 'queue', tags: [], ...(isAmbient() ? { ambient: true } : {}) };
   S.snips.push(s); save();
   L.lastSnip = s.id; L.zone = 'moment';
   buzz(40); beep('snip');
-  renderZone(); renderTape(); updateBadge();
+  renderZone(); if (!isAmbient()) renderTape(); updateBadge();
   announce(`Snipped ${fmt(s.start)} to ${fmt(s.end)}.`);
   clearTimeout(L.flashTimer);
   L.flashTimer = setTimeout(() => { if (L.zone === 'moment') { L.zone = 'idle'; renderZone(); updateListenLive(); } }, 4500);
   return s;
 }
 function startSegment() {
+  if (isAmbient() && (!M.active || M.stopping)) { toast('Start the microphone first.'); return; }
   const t = listenTime();
-  if (t < 1) { toast('Press play first, then triple-tap to start a segment.'); return; }
+  if (t < 1) { toast(isAmbient() ? 'Microphone is warming up — try again in a second.' : 'Press play first, then triple-tap to start a segment.'); return; }
   clearTimeout(L.flashTimer);
-  L.rec = { start: Math.max(0, t - S.settings.leadIn), ep: curEp() };
+  L.rec = { start: Math.max(0, t - S.settings.leadIn), ep: isAmbient() ? M.id : curEp() };
   L.zone = 'recording';
   buzz([30, 60, 30]); beep('start');
   renderZone(); updateListenLive();
@@ -366,24 +564,28 @@ function startSegment() {
 function endSegment(auto) {
   if (!L.rec) return;
   const ep = L.rec.ep;
-  let end = A.mode === 'listen' && A.ep === ep ? now() : (S.listen.pos[ep] || 0);
-  if (end - L.rec.start < 5) end = Math.min(EP[ep].duration, L.rec.start + 5);
-  const s = { id: uid(), kind: 'segment', ep, start: L.rec.start, end, created: Date.now(), status: 'queue', tags: [] };
+  let end = EP[ep]?.ambient ? micElapsed() : (A.mode === 'listen' && A.ep === ep ? now() : (S.listen.pos[ep] || 0));
+  if (end - L.rec.start < 5 && !EP[ep]?.ambient) end = Math.min(EP[ep].duration, L.rec.start + 5);
+  if (end - L.rec.start < 1 && EP[ep]?.ambient) end = L.rec.start + 1;
+  const s = { id: uid(), kind: 'segment', ep, start: L.rec.start, end, created: Date.now(), status: 'queue', tags: [], ...(EP[ep]?.ambient ? { ambient: true } : {}) };
   S.snips.push(s); save();
   L.rec = null; L.zone = 'idle'; L.lastSnip = s.id;
   buzz([40, 80, 40]); beep('end');
-  renderZone(); renderTape(); updateBadge(); updateListenLive();
+  renderZone(); if (!isAmbient()) renderTape(); updateBadge(); updateListenLive();
   toast(`Segment saved · ${fmt(durOf(s))}${auto ? ' (episode ended)' : ''}`, 'Undo', () => removeSnipHard(s.id));
   announce(`Segment saved, ${fmt(durOf(s))} long.`);
 }
 function removeSnipHard(id) {
+  const oldEp = snip(id)?.ep;
   S.snips = S.snips.filter(s => s.id !== id);
   S.albums.forEach(a => (a.items = a.items.filter(r => !(r.type === 'snip' && r.id === id))));
   save(); updateBadge();
   if (L.lastSnip === id) { L.lastSnip = null; if (L.zone === 'moment') L.zone = 'idle'; }
-  if (TAB === 'listen') { renderZone(); renderTape(); updateListenLive(); }
+  if (oldEp && EP[oldEp]?.ambient) removeAmbientIfOrphaned(oldEp);
+  if (TAB === 'listen') { renderZone(); if (!isAmbient()) renderTape(); updateListenLive(); }
 }
 function onZoneTap(e) {
+  if (isAmbient() && (!M.active || M.stopping)) return;
   if (e.target.closest('button')) return;
   if (e.pointerType === 'mouse' && e.button !== 0) return;
   const t = performance.now();
@@ -437,7 +639,7 @@ function clipRow(s, opts = {}) {
   return `<div style="display:flex;align-items:center;gap:6px">
     <button class="clip" data-act="${opts.act || 'open-queue'}" data-id="${s.id}" ${opts.extra || ''}>
       <span class="bdg ${k}" aria-hidden="true">${s.kind === 'segment' ? '3×' : '2×'}</span>
-      <span class="tx"><span class="tt">${esc(titleOf(s))}</span><span class="mono">${fmt(s.start)}–${fmt(s.end)} · ${esc(EP[s.ep].show)} ${EP[s.ep].number}</span>${mwave(s)}</span>
+      <span class="tx"><span class="tt">${esc(titleOf(s))}</span><span class="mono">${fmt(s.start)}–${fmt(s.end)} · ${esc(epLabel(s.ep))}</span>${mwave(s)}</span>
       ${status}
     </button>${opts.more ? `<button class="more" data-act="item-menu" data-type="snip" data-id="${s.id}" data-album="${opts.album || ''}" aria-label="More options for ${esc(titleOf(s))}">${ic('more')}</button>` : ''}</div>`;
 }
@@ -471,6 +673,7 @@ const pItem = () => itemOf(P.list[P.i]);
 // quotes play with a little context around the words; snips play exactly what was captured
 const pRange = () => { const it = pItem(); return P.list[P.i].type === 'quote' ? { start: Math.max(0, it.start - 2.5), end: Math.min(EP[it.ep].duration, it.end + 1) } : { start: it.start, end: it.end }; };
 function openPlayer(list, i = 0, origin = 'review', albumId = null) {
+  if (M.active) { toast('Stop the microphone first to finish saving your audio.'); return; }
   if (!list.length) return;
   if (L.rec) endSegment();
   if (A.mode === 'listen') { S.listen.pos[curEp()] = now(); save(); }
@@ -491,6 +694,7 @@ function playCurrent(autoplay) {
   const it = pItem();
   if (!it) return finishSession();
   P.quoting = false; P.anchor = null; P.sel = null; P.lastWord = null;
+  if (it.ambient && !blobs[it.ep]) { toast('Microphone recording not available in browser storage.'); finishSession(); return; }
   loadEp(it.ep);
   seekTo(pRange().start);
   audio.playbackRate = P.rate;
@@ -507,6 +711,7 @@ function renderPlayer() {
   const head = P.origin === 'review' ? `Session · snip ${P.i + 1} of ${P.list.length}` : P.origin === 'album' ? `${esc(anyAlbum(P.albumId)?.name || 'Album')} · ${P.i + 1} of ${P.list.length}` : 'Playing';
   const pad = isQ ? 1.5 : 0;
   const ss = sentIn(it.ep, it.start - pad, it.end + pad);
+  const microphone = !!it.ambient;
   const R0 = pRange(), bars = peaksFor(it.ep, R0.start, R0.end, 56);
   const inReview = P.origin === 'review';
   el.innerHTML = `
@@ -522,15 +727,16 @@ function renderPlayer() {
       <div class="wave" id="pwave" role="slider" tabindex="0" aria-label="Position in snip" aria-valuemin="0" aria-valuemax="${Math.round(durOf(it))}">${bars.map(v => `<i style="height:${Math.round(12 + v * 88)}%"></i>`).join('')}</div>
       <div class="times"><span class="mono" id="pcur">${fmt(R0.start)}</span><button class="speed" data-act="rate" aria-label="Playback speed">${P.rate}×</button><span class="mono muted" id="prem">−${fmt(R0.end - R0.start)}</span></div>
     </div>
-    <div class="transcript ${P.quoting ? 'quoting' : ''}" id="ptx">
-      <span class="label muted">${P.quoting ? 'Tap the first word, then the last word' : 'Transcript · tap a sentence to jump'}</span>
+      <div class="transcript ${P.quoting ? 'quoting' : ''}" id="ptx">
+      <span class="label muted">${microphone ? 'Microphone recording' : P.quoting ? 'Tap the first word, then the last word' : 'Transcript · tap a sentence to jump'}</span>
+      ${microphone ? `<div class="mic-transcript-empty">${ic('mic', 's28')}<b>Sound from around you</b><p>Recorded with your phone microphone. Automatic transcription isn't available for these clips.</p></div>` : ''}
       ${ss.map(s => {
         const out = s.e < it.start + 0.3 || s.s > it.end - 0.3;
         let off = 0;
         const words = s.t.split(' ').map((w, wi) => { const span = `<span class="w" data-s="${s.i}" data-w="${wi}" data-o="${off}">${esc(w)}</span>`; off += w.length + 1; return span; }).join(' ');
         return `<p class="line ${out ? 'out' : ''}" data-s="${s.i}"><span class="sp">${esc(s.sp)}</span>${words}</p>`;
       }).join('')}
-      ${!P.quoting && !isQ ? `<div class="qhint">${ic('quote', 'f s16')} Want the exact words? Tap Quote, then the first and last word.</div>` : ''}
+      ${!P.quoting && !isQ && !microphone ? `<div class="qhint">${ic('quote', 'f s16')} Want the exact words? Tap Quote, then the first and last word.</div>` : ''}
     </div>
     ${P.quoting ? `<div class="quotebar"><button class="btn card" data-act="quote-cancel">Cancel</button><button class="btn ink" data-act="quote-save" id="qsave" ${P.sel ? '' : 'disabled'}>${ic('quote', 'f s18')} Save quote</button></div>` : `
     <div class="ptrans">
@@ -541,9 +747,9 @@ function renderPlayer() {
     <div class="acts ${isQ || !inReview ? 'three' : ''}">
       ${inReview && !isQ ? `<button class="act" data-act="p-remove">${ic('trash')}Remove</button><button class="act" data-act="p-keep">${ic('bookmark')}Keep</button>` : ''}
       ${!inReview && P.origin === 'album' && P.albumId !== 'kept' ? `<button class="act" data-act="p-unalbum">${ic('x')}Take out</button>` : ''}
-      ${!isQ ? `<button class="act" data-act="quote-start">${ic('quote', 'f qi')}Quote</button>` : `<button class="act" data-act="share-quote" data-id="${it.id}">${ic('share')}Share</button>`}
+      ${!isQ && !microphone ? `<button class="act" data-act="quote-start">${ic('quote', 'f qi')}Quote</button>` : isQ ? `<button class="act" data-act="share-quote" data-id="${it.id}">${ic('share')}Share</button>` : ''}
       <button class="act" data-act="album-sheet" data-type="${ref.type}" data-id="${it.id}">${ic('album')}Album</button>
-      ${!inReview && !(P.origin === 'album' && P.albumId !== 'kept') ? `<button class="act" data-act="p-goto">${ic('headphones')}Episode</button>` : ''}
+      ${!microphone && !inReview && !(P.origin === 'album' && P.albumId !== 'kept') ? `<button class="act" data-act="p-goto">${ic('headphones')}Episode</button>` : ''}
     </div>`}`;
   if (P.quoting) paintSelection();
   updatePlayerLive(true);
@@ -559,7 +765,7 @@ function updatePlayerLive(force) {
   const r = $('#prem'); if (r) r.textContent = '−' + fmt(R.end - t);
   const pb = $('#ppbtn');
   if (pb) { const p = !audio.paused; if (pb.dataset.p !== String(p) || force) { pb.dataset.p = p; pb.innerHTML = ic(p ? 'pause' : 'play', 'f'); pb.setAttribute('aria-label', p ? 'Pause' : 'Play'); } }
-  if (P.quoting) return;
+  if (P.quoting || it.ambient) return;
   // karaoke: highlight current sentence + word
   const sents = EP[it.ep].sentences, si = sents.findIndex(s => t >= s.s && t <= s.e + 0.25);
   $$('#ptx .line').forEach(l => { const on = +l.dataset.s === si; if (on && !l.classList.contains('cur')) { const box = $('#ptx'); if (box && box.scrollHeight > box.clientHeight) box.scrollTo({ top: Math.max(0, l.offsetTop - box.offsetTop - 40), behavior: 'smooth' }); } l.classList.toggle('cur', on); });
@@ -671,14 +877,14 @@ function albumSheet(type, id, onDone) {
   const ents = entsIn(it.ep, it.start - (type === 'quote' ? 1.5 : 0), it.end + (type === 'quote' ? 1.5 : 0));
   const loc = EP[it.ep].location;
   const sugg = [...ents.map(e => e.label)];
-  if (!sugg.includes(loc)) sugg.push(loc);
+  if (loc && !sugg.includes(loc)) sugg.push(loc);
   const draft = { tags: new Set(it.tags || []), albums: new Set(albumsWith(type, id).map(a => a.id)), creating: false };
   const typeIcon = l => { const e = EP[it.ep].entities.find(x => x.label === l); return e ? { place: 'pin', food: 'food', person: 'users' }[e.type] || 'tag' : 'pin'; };
   const render = () => {
     openSheet(`
       <div class="sh"><div><h2>Add to album</h2><div class="mono muted">${type === 'quote' ? 'Quote' : it.kind === 'segment' ? 'Segment' : 'Snip'} · ${esc(type === 'quote' ? '“' + it.text.slice(0, 32) + (it.text.length > 32 ? '…' : '') + '”' : titleOf(it))}</div></div>
         <button class="iconbtn" data-act="close-sheet" aria-label="Close">${ic('x', 's18')}</button></div>
-      <div class="slabel c">${ic('sparkles', 's16')}<span class="label">Labels heard in this ${type === 'quote' ? 'quote' : 'snip'}</span></div>
+      ${it.ambient ? `<p class="muted" style="margin:0;font-size:13px">A microphone recording has no automatic transcript or labels. You can still save it in any album.</p>` : `<div class="slabel c">${ic('sparkles', 's16')}<span class="label">Labels heard in this ${type === 'quote' ? 'quote' : 'snip'}</span></div>`}
       <div class="chips">${sugg.map(l => `<button class="chip sug ${draft.tags.has(l) ? 'on' : ''}" data-tag="${esc(l)}" aria-pressed="${draft.tags.has(l)}">${ic(draft.tags.has(l) ? 'check' : typeIcon(l), 's16')}${esc(l)}</button>`).join('')}</div>
       <span class="label muted">Albums</span>
       <div>
@@ -908,7 +1114,7 @@ function editSnipSheet(id) {
   const minimum = 1; // each saved clip must contain at least one second of audio
   const draft = { start: s.start, end: s.end };
   openSheet(`<div class="sh"><h2>Adjust saved clip</h2><button class="iconbtn" data-act="close-sheet" aria-label="Cancel editing">${ic('x', 's18')}</button></div>
-    <p class="muted" style="margin:0">Moved the capture too late or too early? Adjust the clip boundaries to include the full sentence. The original podcast isn't changed.</p>
+    <p class="muted" style="margin:0">${s.ambient ? 'Trim the microphone recording within the time your mic was on. Audio before you started the mic cannot be recovered.' : 'Moved the capture too late or too early? Adjust the clip boundaries to include the full sentence. The original podcast is unchanged.'}</p>
     <div class="trim-field"><label for="trim-start"><b>Start</b><output id="trim-start-time" for="trim-start">${fmt(draft.start)}</output></label>
       <input id="trim-start" type="range" min="0" max="${Math.max(0, ep.duration - minimum)}" step="0.5" value="${draft.start}" aria-label="Clip start time">
       <div class="trim-nudge"><button type="button" id="trim-start-minus">−5 s</button><button type="button" id="trim-start-plus">+5 s</button></div></div>
@@ -923,7 +1129,7 @@ function editSnipSheet(id) {
   const contextAt = t => {
     const ss = ep.sentences;
     const hit = ss.find(x => t >= x.s && t < x.e) || ss.find(x => x.s >= t) || ss[ss.length - 1];
-    return hit ? hit.t : '';
+    return hit ? hit.t : (s.ambient ? 'No transcript for microphone audio' : '');
   };
   const repaint = () => {
     start.value = draft.start; end.value = draft.end;
@@ -998,6 +1204,18 @@ function showOnboarding(step = 0) {
    EVENTS
    ===================================================================== */
 const ACT = {
+  'source-podcast': () => {
+    if (M.active) { toast('Stop microphone first to finish saving audio.'); return; }
+    S.listen.source = 'podcast'; L.zone = 'idle'; L.rec = null; save(); renderListen();
+  },
+  'source-mic': () => {
+    if (M.active || M.stopping) return;
+    if (L.rec) { toast('Finish your podcast segment before switching sources.'); return; }
+    if (A.mode === 'listen') { S.listen.pos[curEp()] = now(); audio.pause(); A.mode = null; save(); }
+    S.listen.source = 'ambient'; L.zone = 'idle'; L.rec = null; save(); renderListen();
+  },
+  'mic-start': () => { void startMic(); },
+  'mic-stop': () => { void stopMic(); },
   tab: el => { closeSheet(); if (A.mode === 'player') closePlayer(true); if (el.dataset.tab === 'library' && TAB === 'library') { LIB.view = 'home'; } setTab(el.dataset.tab); },
   episodes: () => openSheet(`<div class="sh"><h2>Episodes</h2><button class="iconbtn" data-act="close-sheet" aria-label="Close">${ic('x', 's18')}</button></div>
     ${EPS.map(e => { const p = S.listen.pos[e.id] || 0, done = p >= e.duration - 2; const n = S.snips.filter(s => s.ep === e.id && s.status !== 'removed').length; return `<button class="arow" data-act="pick-ep" data-id="${e.id}" ${e.id === curEp() ? 'aria-current="true"' : ''}>
@@ -1035,7 +1253,7 @@ const ACT = {
     P.list.splice(P.i, 1);
     if (!P.list.length) finishSession(); else { P.i = Math.min(P.i, P.list.length - 1); playCurrent(true); }
   },
-  'p-goto': () => { const it = pItem(); S.listen.ep = it.ep; S.listen.pos[it.ep] = it.start; save(); closePlayer(true); setTab('listen'); toast(`Jumped to ${fmt(it.start)} in ${EP[it.ep].title}`, 'Play', () => listenPlay()); },
+  'p-goto': () => { const it = pItem(); if (it.ambient) { toast('Microphone clips have no podcast episode.'); return; } S.listen.ep = it.ep; S.listen.pos[it.ep] = it.start; save(); closePlayer(true); setTab('listen'); toast(`Jumped to ${fmt(it.start)} in ${EP[it.ep].title}`, 'Play', () => listenPlay()); },
   rate: () => { P.rate = P.rate === 1 ? 1.25 : P.rate === 1.25 ? 1.5 : 1; audio.playbackRate = P.rate; $('[data-act=rate]').textContent = P.rate + '×'; },
   'quote-start': () => { P.quoting = true; P.anchor = null; P.sel = null; audio.pause(); renderPlayer(); },
   'quote-cancel': () => { P.quoting = false; P.anchor = null; P.sel = null; renderPlayer(); },
@@ -1054,7 +1272,7 @@ const ACT = {
     const ref = P.list[P.i], it = pItem();
     openSheet(`<div class="menu">
       ${ref.type === 'snip' ? `<button class="arow" data-act="edit-snip" data-id="${it.id}">${ic('settings', 's18')}Adjust clip start & end</button><button class="arow" data-act="rename-snip" data-id="${it.id}">${ic('pencil', 's18')}Rename snip</button>` : ''}
-      <button class="arow" data-act="p-goto">${ic('headphones', 's18')}Open in episode at ${fmt(it.start)}</button>
+      ${!it.ambient ? `<button class="arow" data-act="p-goto">${ic('headphones', 's18')}Open in episode at ${fmt(it.start)}</button>` : ''}
       <button class="arow" data-act="p-restart">${ic('replay', 's18')}Play from the start</button>
       ${ref.type === 'snip' ? `<button class="arow danger" data-act="delete-snip" data-id="${it.id}">${ic('trash', 's18')}Delete snip</button>` : ''}</div>`);
   },
@@ -1107,6 +1325,8 @@ const ACT = {
   'onb-next': el => showOnboarding(+el.dataset.step),
   'onb-done': () => { $('#onb')?.remove(); S.onboarded = true; save(); setTab('listen'); },
   reset: () => confirmDialog('Reset demo data?', 'This clears everything you captured and restores the starting library.', 'Reset', () => {
+    if (M.active) { toast('Stop microphone first.'); return; }
+    (S.ambientSessions || []).forEach(m => { if (blobs[m.id]) URL.revokeObjectURL(blobs[m.id]); delete blobs[m.id]; delete EP[m.id]; void recordingDelete(m.id); });
     audio.pause(); A.mode = null; A.ep = null; L.zone = 'idle'; L.rec = null; L.lastSnip = null;
     S = seed(); S.onboarded = true; save(); closeSheet(); updateBadge(); LIB.view = 'home'; LIB.seg = 'albums'; setTab('listen'); toast('Demo data restored');
   }),
@@ -1169,6 +1389,11 @@ audio.addEventListener('ended', () => {
 /* main loop: keeps progress, captions and snip boundaries in sync */
 let lastSave = 0, advancing = false;
 function loop() {
+  if (M.active && isAmbient()) {
+    if (EP[M.id] && !M.stopping) EP[M.id].duration = Math.max(1, micElapsed());
+    updateListenLive();
+    if (!M.stopping && micElapsed() >= 10 * 60) { toast('10-minute microphone session limit reached. Saving clips…'); void stopMic(); }
+  }
   if (A.mode === 'listen' && !audio.paused) {
     updateListenLive();
     if (performance.now() - lastSave > 3000) { S.listen.pos[A.ep] = now(); save(); lastSave = performance.now(); }
@@ -1182,8 +1407,11 @@ function loop() {
   }
   requestAnimationFrame(loop);
 }
-document.addEventListener('visibilitychange', () => { if (!document.hidden && A.mode === 'listen' && !audio.paused) keepAwake(true); });
-window.addEventListener('hashchange', () => { const t = location.hash.slice(1); if (t && t !== TAB && ['listen', 'review', 'library'].includes(t)) { if (A.mode === 'player') closePlayer(true); setTab(t, false); } });
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden && A.mode === 'listen' && !audio.paused) keepAwake(true);
+  if (document.hidden && M.active) toast('Keep the phone screen awake while capturing microphone audio.', null, null, 7500);
+});
+window.addEventListener('hashchange', () => { const t = location.hash.slice(1); if (t && t !== TAB && ['listen', 'review', 'library'].includes(t)) { if (M.active) { history.replaceState(null, '', '#listen'); toast('Stop microphone first.'); return; } if (A.mode === 'player') closePlayer(true); setTab(t, false); } });
 
 /* ---------- boot ---------- */
 async function boot() {
@@ -1198,6 +1426,8 @@ async function boot() {
   const stored = load();
   S = stored && stored.v === 1 && stored.snips ? stored : seed();
   S.settings = { leadIn: 20, haptics: true, sound: true, captions: true, ...S.settings };
+  S.listen.source = S.listen.source || 'podcast';
+  await hydrateAmbient();
   save();
   preloadAll();
   $('#loading').classList.add('gone');
