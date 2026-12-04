@@ -1,2 +1,24 @@
 .DS_Store
 *.log
+
+# node
+node_modules/
+
+# generated web bundle (built from the repo root by scripts/build-www.mjs)
+www/
+
+# generated icon/splash source art (rendered from icon.svg)
+assets/
+
+# ---- iOS ----
+ios/App/App/public/
+ios/App/build/
+ios/App/Pods/
+ios/App/.build/
+ios/App/App.xcworkspace/xcuserdata/
+ios/App/App.xcodeproj/xcuserdata/
+ios/App/App.xcodeproj/project.xcworkspace/xcuserdata/
+DerivedData/
+*.xcuserstate
+
+icons/
