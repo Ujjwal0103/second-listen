@@ -1,0 +1,29 @@
+{
+  "name": "second-listen",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Snip podcast moments without stopping, then review them in one sitting.",
+  "scripts": {
+    "build": "node scripts/build-www.mjs",
+    "sync": "npm run build && cap sync",
+    "ios": "npm run sync && cap open ios",
+    "serve": "python3 -m http.server 8000"
+  },
+  "devDependencies": {
+    "@capacitor/assets": "^4.0.0",
+    "@capacitor/cli": "^9.0.0",
+    "sharp": "^0.35.6"
+  },
+  "dependencies": {
+    "@capacitor-community/keep-awake": "^8.0.1",
+    "@capacitor/app": "^9.0.2",
+    "@capacitor/clipboard": "^9.0.2",
+    "@capacitor/core": "^9.0.0",
+    "@capacitor/filesystem": "^9.0.0",
+    "@capacitor/haptics": "^9.0.0",
+    "@capacitor/ios": "^9.0.0",
+    "@capacitor/share": "^9.0.2",
+    "@capacitor/splash-screen": "^9.0.2",
+    "@capacitor/status-bar": "^9.0.2"
+  }
+}

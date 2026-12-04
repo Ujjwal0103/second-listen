@@ -1,0 +1,25 @@
+{
+  "appId": "edu.upenn.cis4120.secondlisten",
+  "appName": "Second Listen",
+  "webDir": "www",
+  "ios": {
+    "contentInset": "never",
+    "backgroundColor": "#141210",
+    "limitsNavigationsToAppBoundDomains": true
+  },
+  "plugins": {
+    "SplashScreen": {
+      "launchAutoHide": false,
+      "backgroundColor": "#141210",
+      "showSpinner": false
+    },
+    "StatusBar": {
+      "style": "DARK",
+      "backgroundColor": "#141210",
+      "overlaysWebView": false
+    },
+    "Keyboard": {
+      "resize": "none"
+    }
+  }
+}
