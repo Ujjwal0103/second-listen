@@ -728,7 +728,7 @@ function renderPlayer() {
       <div class="times"><span class="mono" id="pcur">${fmt(R0.start)}</span><button class="speed" data-act="rate" aria-label="Playback speed">${P.rate}×</button><span class="mono muted" id="prem">−${fmt(R0.end - R0.start)}</span></div>
     </div>
       <div class="transcript ${P.quoting ? 'quoting' : ''}" id="ptx">
-      <span class="label muted">${microphone ? 'Microphone recording' : P.quoting ? 'Tap the first word, then the last word' : 'Transcript · tap a sentence to jump'}</span>
+      <span class="label muted">${microphone ? 'Microphone recording' : P.quoting ? 'Tap the first and last word, or press and hold, then drag' : 'Transcript · tap a sentence to jump'}</span>
       ${microphone ? `<div class="mic-transcript-empty">${ic('mic', 's28')}<b>Sound from around you</b><p>Recorded with your phone microphone. Automatic transcription isn't available for these clips.</p></div>` : ''}
       ${ss.map(s => {
         const out = s.e < it.start + 0.3 || s.s > it.end - 0.3;
@@ -736,7 +736,7 @@ function renderPlayer() {
         const words = s.t.split(' ').map((w, wi) => { const span = `<span class="w" data-s="${s.i}" data-w="${wi}" data-o="${off}">${esc(w)}</span>`; off += w.length + 1; return span; }).join(' ');
         return `<p class="line ${out ? 'out' : ''}" data-s="${s.i}"><span class="sp">${esc(s.sp)}</span>${words}</p>`;
       }).join('')}
-      ${!P.quoting && !isQ && !microphone ? `<div class="qhint">${ic('quote', 'f s16')} Want the exact words? Tap Quote, then the first and last word.</div>` : ''}
+      ${!P.quoting && !isQ && !microphone ? `<div class="qhint">${ic('quote', 'f s16')} Want the exact words? Tap Quote, then tap the first and last word.</div>` : ''}
     </div>
     ${P.quoting ? `<div class="quotebar"><button class="btn card" data-act="quote-cancel">Cancel</button><button class="btn ink" data-act="quote-save" id="qsave" ${P.sel ? '' : 'disabled'}>${ic('quote', 'f s18')} Save quote</button></div>` : `
     <div class="ptrans">
@@ -841,11 +841,87 @@ function selText() {
   }
   return out.join(' ').replace(/^[“"'(]+/, '').replace(/[,;:”"')]+$/, '');
 }
+const wordKey = w => [+w.dataset.s, +w.dataset.w];
+const orderSel = (a, k) => (k[0] < a[0] || (k[0] === a[0] && k[1] < a[1]) ? [k, a] : [a, k]);
 function onWordTap(w) {
-  const k = [+w.dataset.s, +w.dataset.w];
+  const k = wordKey(w);
   if (!P.anchor || P.sel) { P.anchor = k; P.sel = null; }
-  else { const a = P.anchor, before = k[0] < a[0] || (k[0] === a[0] && k[1] < a[1]); P.sel = before ? [k, a] : [a, k]; }
+  else P.sel = orderSel(P.anchor, k);
   paintSelection();
+}
+/* drag across words to select a quote; a plain tap still goes through onWordTap.
+   Touch: press and hold a word (~350ms) to start, so an ordinary swipe still scrolls the transcript.
+   Mouse: dragging starts immediately (it never scrolls). */
+const HOLD_MS = 350, HOLD_SLOP = 10;
+const QD = { id: null, start: null, active: false, moved: false, x0: 0, y0: 0, x: 0, y: 0, raf: 0, timer: 0, suppressClick: false };
+function quoteDragStart(e, w) {
+  if (e.pointerType === 'mouse' && e.button !== 0) return;
+  quoteDragStop();
+  Object.assign(QD, { id: e.pointerId, start: wordKey(w), active: false, moved: false, x0: e.clientX, y0: e.clientY, x: e.clientX, y: e.clientY });
+  // touch pointers are implicitly captured by the word; release so elementFromPoint tracking is clean
+  if (w.hasPointerCapture?.(e.pointerId)) w.releasePointerCapture(e.pointerId);
+  window.addEventListener('pointermove', quoteDragMove);
+  window.addEventListener('pointerup', quoteDragEnd);
+  window.addEventListener('pointercancel', quoteDragEnd);
+  if (e.pointerType === 'mouse') quoteDragActivate(false);
+  else QD.timer = setTimeout(() => quoteDragActivate(true), HOLD_MS);
+}
+function quoteDragActivate(byHold) {
+  QD.active = true;
+  if (byHold) {
+    // the hold itself selects the pressed word, so letting go right away still gives a one-word quote
+    P.anchor = QD.start; P.sel = [QD.start, QD.start]; QD.moved = true;
+    paintSelection();
+    navigator.vibrate?.(10);
+  }
+  QD.raf = requestAnimationFrame(quoteDragTick);
+}
+function quoteDragUpdate() {
+  const w = document.elementFromPoint(QD.x, QD.y)?.closest('#ptx.quoting .w');
+  if (!w) return;
+  const k = wordKey(w);
+  if (!QD.moved && k[0] === QD.start[0] && k[1] === QD.start[1]) return;
+  QD.moved = true;
+  P.anchor = QD.start; P.sel = orderSel(QD.start, k);
+  paintSelection();
+}
+function quoteDragMove(ev) {
+  if (ev.pointerId !== QD.id) return;
+  QD.x = ev.clientX; QD.y = ev.clientY;
+  if (!QD.active) {
+    // moved before the hold finished: it's a scroll, let the browser have it
+    if (Math.hypot(QD.x - QD.x0, QD.y - QD.y0) > HOLD_SLOP) quoteDragStop();
+    return;
+  }
+  quoteDragUpdate();
+}
+// once a hold has started a selection, stop the finger from also scrolling the page
+document.addEventListener('touchmove', e => { if (QD.active) e.preventDefault(); }, { passive: false });
+// Android fires contextmenu on long-press; don't let it pop up over the transcript
+document.addEventListener('contextmenu', e => { if (e.target.closest?.('#ptx.quoting')) e.preventDefault(); });
+function quoteDragTick() {
+  if (!QD.active) return;
+  // auto-scroll the transcript while the finger rests near its top or bottom edge
+  const box = $('#ptx');
+  if (box && QD.moved) {
+    const r = box.getBoundingClientRect(), edge = 36;
+    const dy = QD.y < r.top + edge ? -1 : QD.y > r.bottom - edge ? 1 : 0;
+    if (dy) { box.scrollTop += dy * 6; quoteDragUpdate(); }
+  }
+  QD.raf = requestAnimationFrame(quoteDragTick);
+}
+function quoteDragStop() {
+  clearTimeout(QD.timer); cancelAnimationFrame(QD.raf);
+  window.removeEventListener('pointermove', quoteDragMove);
+  window.removeEventListener('pointerup', quoteDragEnd);
+  window.removeEventListener('pointercancel', quoteDragEnd);
+  QD.id = null; QD.active = false;
+}
+function quoteDragEnd(ev) {
+  if (ev.pointerId !== QD.id) return;
+  // a hold or drag that set the selection shouldn't also count as a tap on the word it ended on
+  if (QD.active && QD.moved) { QD.suppressClick = true; setTimeout(() => (QD.suppressClick = false), 400); }
+  quoteDragStop();
 }
 function saveQuoteSheet() {
   const it = pItem(), text = selText(), [a, b] = P.sel;
@@ -1334,7 +1410,7 @@ const ACT = {
 
 document.addEventListener('click', e => {
   const w = e.target.closest('#ptx.quoting .w');
-  if (w) return onWordTap(w);
+  if (w) { if (QD.suppressClick) { QD.suppressClick = false; return; } return onWordTap(w); }
   const line = e.target.closest('#ptx:not(.quoting) .line:not(.out)');
   if (line && A.mode === 'player' && !P.done) {
     const it = pItem();
@@ -1354,6 +1430,8 @@ document.addEventListener('click', e => {
 });
 document.addEventListener('pointerdown', e => {
   if (e.target.closest('#zone')) onZoneTap(e);
+  const qw = e.target.closest('#ptx.quoting .w');
+  if (qw) quoteDragStart(e, qw);
   const tape = e.target.closest('#tape');
   if (tape) {
     tapeSeek(e);
