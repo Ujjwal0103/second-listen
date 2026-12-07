@@ -187,6 +187,7 @@ body.playing-listen .tab[data-tab=listen]:not([aria-current]) .dot{display:block
 .transcript .sp{display:block;font:700 11px/14px var(--body);letter-spacing:.08em;text-transform:uppercase;color:var(--muted);margin-bottom:1px}
 .w{border-radius:4px;transition:background .12s}
 .w.now{background:var(--hl)}
+.transcript.quoting{user-select:none;-webkit-user-select:none;-webkit-touch-callout:none}
 .quoting .w{cursor:pointer;padding:1px 0}
 .quoting .line{color:var(--ink);opacity:1}
 .w.sel{background:var(--tangerineSoft);box-shadow:0 0 0 2px var(--tangerineSoft)}
